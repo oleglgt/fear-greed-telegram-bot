@@ -11,7 +11,7 @@ import textwrap
 import threading
 import time as time_module
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -96,7 +96,7 @@ AI_PROVIDERS = ("claude", "openai", "deepseek")
 NEWS_HISTORY_FILE = "news_history.json"
 NEWS_HISTORY_HOURS = 72
 BOT_STATE_FILE = "bot_state.json"
-BOT_VERSION = "v5.11.0"
+BOT_VERSION = "v5.11.1"
 BOT_STARTED_AT = datetime.now(timezone.utc)
 
 # Env markers the common hosting platforms inject; lets /status answer
@@ -1924,18 +1924,16 @@ def summarize_news_best_effort(
         debug_logs.append(f"Article fetch: {fetched}/{len(items)} bodies")
     batch_size = int(os.getenv("NEWS_TRANSLATE_BATCH_SIZE", "5"))
     batch_size = max(1, min(batch_size, 10))
-    translated_any = False
 
-    def summarize_batch(start: int) -> list[dict]:
-        batch = items[start : start + batch_size]
+    def summarize_ids(ids: list[int], batch_provider: str, stage_label: str) -> list[dict]:
         payload_items = [
             {
-                "id": idx + start,
-                "headline_en": item["headline_en"],
-                "details_en": item["details_en"],
-                "article_en": item.get("_article_en", ""),
+                "id": idx,
+                "headline_en": items[idx]["headline_en"],
+                "details_en": items[idx]["details_en"],
+                "article_en": items[idx].get("_article_en", ""),
             }
-            for idx, item in enumerate(batch)
+            for idx in ids
         ]
         messages = [
             {
@@ -1963,8 +1961,8 @@ def summarize_news_best_effort(
         text = call_openai_chat(
             messages,
             temperature=0.0,
-            stage_label=f"news summary batch {start // batch_size + 1}",
-            provider=provider,
+            stage_label=stage_label,
+            provider=batch_provider,
         )
         raw = parse_json_payload(text)
         if not isinstance(raw, dict):
@@ -1972,53 +1970,87 @@ def summarize_news_best_effort(
         rows = raw.get("items", [])
         return rows if isinstance(rows, list) else []
 
+    def apply_rows(rows: list[dict], allowed: set[int]) -> set[int]:
+        """Write translations into items; return ids that got a Russian headline."""
+        done: set[int] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                idx = int(row.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if idx not in allowed:
+                continue
+            headline_ru = normalize_text(str(row.get("headline_ru", "")))
+            details_ru_raw = str(row.get("details_ru", ""))
+            details_ru_lines = [normalize_text(x) for x in details_ru_raw.splitlines()]
+            details_ru = "\n".join([line for line in details_ru_lines if line]).strip()
+            if headline_ru:
+                items[idx]["headline_ru"] = headline_ru
+                done.add(idx)
+            if details_ru:
+                items[idx]["details_ru"] = details_ru
+        return done
+
+    # A single bad answer (e.g. Claude returning malformed JSON) used to leave
+    # that whole batch in English while the other batches were translated,
+    # giving a mixed-language digest. Each batch now retries its untranslated
+    # items once on the same provider, then once via OpenAI.
+    attempt_providers = [provider, provider]
+    if provider != "openai" and os.getenv("OPENAI_API_KEY", "").strip():
+        attempt_providers.append("openai")
+
+    def run_batch(start: int) -> list[str]:
+        """Translate one batch; return the providers that produced translations."""
+        batch_no = start // batch_size + 1
+        pending = list(range(start, min(start + batch_size, len(items))))
+        used: list[str] = []
+        for attempt, attempt_provider in enumerate(attempt_providers, 1):
+            label = f"news summary batch {batch_no} try {attempt}"
+            try:
+                rows = summarize_ids(pending, attempt_provider, label)
+            except Exception as exc:
+                # Always log: silent per-batch failures are exactly how the
+                # digest ships in English with no trace in Render logs.
+                logger.warning("%s (provider=%s) failed: %s", label, attempt_provider, exc)
+                if debug_logs is not None:
+                    debug_logs.append(f"Summary {label} ({attempt_provider}) failed ({exc})")
+                continue
+            done = apply_rows(rows, set(pending))
+            if done:
+                used.append(attempt_provider)
+            pending = [idx for idx in pending if idx not in done]
+            if not pending:
+                break
+            logger.warning(
+                "%s (provider=%s): %d item(s) still untranslated", label, attempt_provider, len(pending)
+            )
+            if debug_logs is not None:
+                debug_logs.append(f"Summary {label} ({attempt_provider}): {len(pending)} untranslated")
+        if pending:
+            logger.warning("news summary batch %d: %d item(s) left in English", batch_no, len(pending))
+        return used
+
     # Batches are independent (each writes its own item indices), so run them
     # concurrently: with slower models (DeepSeek v4-pro) a sequential loop was
     # taking minutes; parallel runs collapse it to roughly one batch's latency.
     starts = list(range(0, len(items), batch_size))
     workers = max(1, min(int(os.getenv("NEWS_SUMMARY_WORKERS", "3")), 6, len(starts)))
+    used_providers: set[str] = set()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(summarize_batch, start): start for start in starts}
-        for future in as_completed(futures):
-            try:
-                rows = future.result()
-            except Exception as exc:
-                # Always log: silent per-batch failures are exactly how the
-                # digest ships in English with no trace in Render logs.
-                logger.warning("news summary batch (provider=%s) failed: %s", provider, exc)
-                if debug_logs is not None:
-                    debug_logs.append(f"Summary batch failed ({exc})")
-                continue
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                try:
-                    idx = int(row.get("id"))
-                except (TypeError, ValueError):
-                    continue
-                if idx < 0 or idx >= len(items):
-                    continue
-                headline_ru = normalize_text(str(row.get("headline_ru", "")))
-                details_ru_raw = str(row.get("details_ru", ""))
-                details_ru_lines = [normalize_text(x) for x in details_ru_raw.splitlines()]
-                details_ru = "\n".join([line for line in details_ru_lines if line]).strip()
-                if headline_ru:
-                    items[idx]["headline_ru"] = headline_ru
-                if details_ru:
-                    items[idx]["details_ru"] = details_ru
-                translated_any = True
-    if not translated_any:
+        for used in pool.map(run_batch, starts):
+            used_providers.update(used)
+    if not used_providers:
         logger.warning("news summary (provider=%s): no batch produced translations", provider)
-        # Every batch failed on this provider (bad key, workspace header,
-        # outage). Rather than ship the digest in English, retry via OpenAI.
-        if provider != "openai" and os.getenv("OPENAI_API_KEY", "").strip():
-            logger.warning("news summary: retrying all batches via openai")
-            if debug_logs is not None:
-                debug_logs.append(f"Summary: {provider} produced nothing, retrying via openai")
-            return summarize_news_best_effort(items, debug_logs, provider="openai")
+        if debug_logs is not None:
+            debug_logs.append("Summary: failed")
+        return None
+    # Footer label: "claude", "openai" (full fallback) or "claude+openai".
+    result = "+".join(p for p in [provider, "openai"] if p in used_providers)
     if debug_logs is not None:
-        debug_logs.append(f"Summary: done via {provider}" if translated_any else "Summary: failed")
-    return provider if translated_any else None
+        debug_logs.append(f"Summary: done via {result}")
+    return result
 
 
 def format_expanded_details(item: dict[str, str]) -> str:
@@ -2560,6 +2592,8 @@ def build_news_block(
         # Footer shows who actually translated, not who was asked.
         if used_provider is None:
             ai_label = f"none ({summary_provider} failed, untranslated)"
+        elif "+" in used_provider:
+            ai_label = f"{used_provider} (partial fallback)"
         elif used_provider != summary_provider:
             ai_label = f"{used_provider} (fallback, {summary_provider} failed)"
         else:
